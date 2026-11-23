@@ -3,7 +3,6 @@ repos:
     rev: 0.4.0
     hooks:
       - id: cargo-fmt
-      - id: cargo-update
       - id: cargo-clippy
         args: ["--all-targets", "--all-features", "--", "-D", "warnings"]
       - id: cargo-check
