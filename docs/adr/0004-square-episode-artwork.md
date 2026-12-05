@@ -53,7 +53,10 @@ the square instead.
 4. **Composition failure is not an error to the player.** The route answers
    `302` to `hqdefault.jpg`, which every video has: the player crops it exactly
    as it did before this route existed. A broken tile would be worse than a
-   cropped picture.
+   cropped picture. Cold compositions are gated, and their wait is bounded
+   (`MAX_COMPOSITIONS`, `QUEUE_TIMEOUT` in the artwork module): a player
+   refreshing a feed asks for every Episode's square at once, and a request
+   that cannot get a turn in time takes the same `302`.
 5. **The route takes a video id and nothing else.** The upstream URL is built
    server-side from that id, so the route cannot be pointed at a host of the
    caller's choosing (the same SSRF concern the transcode route's whitelist

@@ -65,6 +65,20 @@ pub const SOURCE_VARIANTS: [&str; 2] = ["maxresdefault.jpg", "mqdefault.jpg"];
 /// a fallback, never a source.
 pub const FALLBACK_VARIANT: &str = "hqdefault.jpg";
 
+/// How many cold squares may be prepared at once — the upstream fetch and the
+/// ffmpeg run it feeds (`docs/adr/0004-square-episode-artwork.md`). Fixed
+/// rather than configurable: one composition is short, and the bound exists to
+/// stop a cold feed refresh from becoming one ffmpeg per Episode.
+const MAX_COMPOSITIONS: usize = 2;
+
+/// The gate every cold square waits at.
+static COMPOSITION_GATE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_COMPOSITIONS);
+
+/// How long a request queues for a turn before the route answers with the
+/// fallback still.
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Cache layout. The version is bumped whenever the composition itself
 /// changes: a cached entry is never invalidated any other way, because the
 /// square for a given id is otherwise immutable.
@@ -163,6 +177,24 @@ pub async fn square_artwork(
     video_id: &str,
     fetcher: &dyn ThumbnailFetcher,
 ) -> eyre::Result<Vec<u8>> {
+    square_artwork_within(video_id, fetcher, QUEUE_TIMEOUT).await
+}
+
+/// [`square_artwork`], waiting at most `queue_wait` for a turn: the budget is
+/// a parameter so tests can drive it at their own speed.
+async fn square_artwork_within(
+    video_id: &str,
+    fetcher: &dyn ThumbnailFetcher,
+    queue_wait: Duration,
+) -> eyre::Result<Vec<u8>> {
+    if let Some(cached) = cached_square(video_id).await {
+        return Ok(cached);
+    }
+    let _turn = tokio::time::timeout(queue_wait, COMPOSITION_GATE.acquire())
+        .await
+        .map_err(|_| eyre!("no composition turn within {queue_wait:?} for {video_id}"))?
+        .wrap_err("the composition gate is closed")?;
+    // the request that held the turn before this one may have composed it
     if let Some(cached) = cached_square(video_id).await {
         return Ok(cached);
     }
@@ -266,6 +298,7 @@ async fn remember_square(video_id: &str, square: &[u8]) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use super::*;
@@ -352,9 +385,16 @@ mod tests {
         );
     }
 
+    /// How many requests a test fires at once — a player refreshing a feed.
+    const COMPOSITION_BURST: usize = 8;
+
     struct FakeThumbnails {
         available: HashMap<String, Vec<u8>>,
         asked: Mutex<Vec<String>>,
+        delay: Duration,
+        answer_any_url: bool,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
     }
 
     impl FakeThumbnails {
@@ -375,7 +415,25 @@ mod tests {
                     })
                     .collect(),
                 asked: Mutex::new(Vec::new()),
+                delay: Duration::ZERO,
+                answer_any_url: false,
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
             }
+        }
+
+        /// A fetcher that answers any url with the source still after `delay`,
+        /// recording how many cold compositions were in flight at once.
+        fn counting(delay: Duration) -> Self {
+            Self {
+                delay,
+                answer_any_url: true,
+                ..Self::with(vec![])
+            }
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.peak_in_flight.load(Ordering::SeqCst)
         }
     }
 
@@ -383,7 +441,14 @@ mod tests {
     impl ThumbnailFetcher for FakeThumbnails {
         async fn fetch(&self, url: &str) -> eyre::Result<Option<Vec<u8>>> {
             self.asked.lock().unwrap().push(url.to_string());
-            Ok(self.available.get(url).cloned())
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            match self.available.get(url) {
+                Some(bytes) => Ok(Some(bytes.clone())),
+                None => Ok(self.answer_any_url.then(source_still)),
+            }
         }
     }
 
@@ -412,5 +477,59 @@ mod tests {
                 .is_err(),
             "no source still means no square: the route must fall back"
         );
+    }
+
+    /// A player refreshing a feed asks for every Episode's square at once: the
+    /// gate must bound that burst.
+    #[actix_rt::test]
+    async fn test_a_cold_burst_composes_within_the_bound() {
+        let fetcher = FakeThumbnails::counting(Duration::from_millis(60));
+        let ids: Vec<String> = (0..COMPOSITION_BURST)
+            .map(|_| uncached_video_id())
+            .collect();
+
+        // a wait long enough that this test measures the bound only: the
+        // budget it answers within is the next test's subject
+        let squares = futures::future::join_all(
+            ids.iter()
+                .map(|id| square_artwork_within(id, &fetcher, Duration::from_secs(60)))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+
+        for square in squares {
+            square.expect("every request in a burst still gets a square");
+        }
+        assert!(
+            fetcher.peak_in_flight() <= MAX_COMPOSITIONS,
+            "a cold burst must not compose more than {MAX_COMPOSITIONS} at once, saw {}",
+            fetcher.peak_in_flight()
+        );
+    }
+
+    /// A request that cannot get a turn in time gives up, so the route answers
+    /// it with the fallback still instead of leaving a player waiting.
+    #[actix_rt::test]
+    async fn test_a_full_queue_answers_within_the_wait_budget() {
+        let fetcher = FakeThumbnails::counting(Duration::from_millis(300));
+        let ids: Vec<String> = (0..COMPOSITION_BURST)
+            .map(|_| uncached_video_id())
+            .collect();
+
+        let answers = futures::future::join_all(
+            ids.iter()
+                .map(|id| square_artwork_within(id, &fetcher, Duration::from_millis(50)))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+
+        let refusals = answers.iter().filter(|answer| answer.is_err()).count();
+        assert!(
+            refusals > 0,
+            "with every slot busy past the budget a request must give up, got no refusal"
+        );
+        for square in answers.iter().flatten() {
+            assert_eq!(jpeg_dimensions(square), (CANVAS_PX, CANVAS_PX));
+        }
     }
 }
