@@ -207,7 +207,7 @@ async fn get_youtube_video_duration_with_ytdlp(url: &Url) -> eyre::Result<Option
 
     let output = match yt_dlp::run(&["--get-duration", url.as_str()]).await {
         Ok(output) => output,
-        Err(yt_dlp::YtDlpError::Timeout) => {
+        Err(yt_dlp::YtDlpError::Timeout(_)) => {
             warn!(
                 "yt-dlp duration fetch timed out after {}s",
                 yt_dlp::TIMEOUT.as_secs()

@@ -69,41 +69,112 @@ impl Drop for EnvPin {
     }
 }
 
+/// One scripted `yt-dlp` answer: what it writes, how it exits, and how long it
+/// takes — the delay is what drives an invocation into a caller's deadline.
+#[cfg(unix)]
+pub(crate) struct StubYtDlpResponse {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: i32,
+    pub(crate) delay: std::time::Duration,
+}
+
+#[cfg(unix)]
+impl StubYtDlpResponse {
+    /// An answer that takes no time: `stdout` on stdout, `stderr` on stderr,
+    /// then `exit_code`.
+    pub(crate) fn new(stdout: &str, stderr: &str, exit_code: i32) -> Self {
+        Self {
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            exit_code,
+            delay: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Answer only after `delay` — an invocation a shorter budget times out on.
+    pub(crate) fn delaying(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+/// One `case` arm of the stub's dispatcher: `label` is the invocation number
+/// it answers for (`*` for the catch-all), `files` the suffix its recorded
+/// stdout and stderr files carry, and `response` what it writes and exits with.
+#[cfg(unix)]
+fn case_arm(dir: &Path, label: &str, files: &usize, response: &StubYtDlpResponse) -> String {
+    let stdout_file = dir.join(format!("stdout.{files}"));
+    let stderr_file = dir.join(format!("stderr.{files}"));
+    std::fs::write(&stdout_file, &response.stdout).unwrap();
+    std::fs::write(&stderr_file, &response.stderr).unwrap();
+    let pause = if response.delay.is_zero() {
+        String::new()
+    } else {
+        format!("sleep {:.3}; ", response.delay.as_secs_f64())
+    };
+    format!(
+        "{label}) {pause}cat '{s}'; cat '{e}' >&2; exit {c};;\n",
+        s = stdout_file.display(),
+        e = stderr_file.display(),
+        c = response.exit_code
+    )
+}
+
 /// A stub `yt-dlp` installed on `PATH` that records the argv it was handed
-/// and answers with a fixed stdout, stderr and exit code — the spawn seam,
-/// where the wrapper's argv and its account of a failure are observable
-/// without YouTube. Hold [`env_lock`] for the stub's whole life: it mutates
-/// `PATH`.
+/// and answers with a scripted stdout, stderr and exit code — the spawn seam,
+/// where the wrapper's argv, its account of a failure and the number of
+/// spawns are observable without YouTube. Hold [`env_lock`] for the stub's
+/// whole life: it mutates `PATH`.
 #[cfg(unix)]
 pub(crate) struct StubYtDlp {
     _dir: TempDir,
     args_file: PathBuf,
+    counter_file: PathBuf,
     _path: EnvPin,
 }
 
 #[cfg(unix)]
 impl StubYtDlp {
-    /// Install a stub that prints `stdout`, prints `stderr` on stderr and
-    /// exits with `exit_code`.
+    /// Install a stub that answers every invocation with `stdout` on stdout,
+    /// `stderr` on stderr and `exit_code`.
     pub(crate) fn install(tag: &str, stdout: &str, stderr: &str, exit_code: i32) -> Self {
+        Self::install_sequence(tag, &[StubYtDlpResponse::new(stdout, stderr, exit_code)])
+    }
+
+    /// Install a stub that answers its `n`th invocation with the `n`th
+    /// response, repeating the last response for every invocation after the
+    /// list — the seam where a retried or repeated spawn is observable.
+    pub(crate) fn install_sequence(tag: &str, responses: &[StubYtDlpResponse]) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
+        assert!(!responses.is_empty(), "a stub needs at least one response");
         let dir = TempDir::new(&format!("yt-dlp-stub-{tag}"));
         let args_file = dir.path().join("argv");
-        let stdout_file = dir.path().join("stdout");
-        let stderr_file = dir.path().join("stderr");
-        std::fs::write(&stdout_file, stdout).unwrap();
-        std::fs::write(&stderr_file, stderr).unwrap();
+        let counter_file = dir.path().join("counter");
 
-        // every interpolated path is a generated UUID name, so single-quoting
-        // it in the script is safe
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat '{}'\ncat '{}' >&2\nexit {}\n",
-            args_file.display(),
-            stdout_file.display(),
-            stderr_file.display(),
-            exit_code
+        // Every interpolated path is a generated UUID name and every exit code
+        // an integer literal, so single-quoting them in the script is safe.
+        // The dispatcher walks the response list, then repeats the last arm for
+        // every further invocation.
+        let mut script = format!(
+            "#!/bin/sh\nn=0\n[ -f '{counter}' ] && n=$(cat '{counter}')\nn=$((n+1))\n\
+             echo $n > '{counter}'\nprintf '%s\\n' \"$@\" >> '{args}'\n\
+             case \"$n\" in\n",
+            counter = counter_file.display(),
+            args = args_file.display(),
         );
+        // One `case` arm per response, labelled by its invocation number, then
+        // the catch-all arm that answers like the last response.
+        for (index, response) in responses.iter().enumerate() {
+            let n = index + 1;
+            script.push_str(&case_arm(dir.path(), &n.to_string(), &n, response));
+        }
+        let last_response = responses.last().expect("a stub needs a response");
+        let last = responses.len();
+        script.push_str(&case_arm(dir.path(), "*", &last, last_response));
+        script.push_str("esac\n");
+
         let program = dir.path().join("yt-dlp");
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -118,18 +189,32 @@ impl StubYtDlp {
         Self {
             _dir: dir,
             args_file,
+            counter_file,
             _path: path,
         }
     }
 
-    /// The argv the stub was invoked with. A missing record means the stub
-    /// never ran, so it panics rather than passing off an empty invocation.
+    /// The argv of every invocation, oldest first. Recorded by appending, so a
+    /// stub that ran more than once shows each invocation's args in order. A
+    /// missing record means the stub never ran, so it panics rather than
+    /// passing off an empty invocation.
     pub(crate) fn recorded_args(&self) -> Vec<String> {
         std::fs::read_to_string(&self.args_file)
             .expect("the stub must record the argv it was handed")
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// How many times the stub has spawned — the observable the retry budget
+    /// is asserted through. A missing counter means the stub never ran, so it
+    /// panics rather than passing off a zero a test could trust.
+    pub(crate) fn invocations(&self) -> usize {
+        std::fs::read_to_string(&self.counter_file)
+            .expect("the stub must record its invocation count")
+            .trim()
+            .parse()
+            .expect("the stub's counter must be a number")
     }
 }
 
