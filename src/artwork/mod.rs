@@ -361,6 +361,9 @@ mod tests {
 
     /// The cache is an optimisation, never a dependency (ADR 0003 stays about
     /// the feed cache): with Redis unreachable the square is still composed.
+    /// The env lock spans the call on purpose — Redis is configured at call
+    /// time (the house idiom, see `server::tests`).
+    #[allow(clippy::await_holding_lock)]
     #[actix_rt::test]
     async fn test_square_artwork_composes_when_redis_is_down() {
         let _env = crate::test_support::env_lock();
