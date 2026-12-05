@@ -139,8 +139,8 @@ fn episode_facts_from_atom_entry(
         .map(|thumbnail| thumbnail.image.uri.clone());
 
     // feed-rs 3 dates are jiff; the shaper speaks chrono. Convert the instant,
-    // never the formatted text. Split it by Euclid: jiff's subsecond is signed
-    // before the epoch, chrono's must land in 0..1e9 after the second.
+    // never the formatted text. jiff's as_nanosecond is a signed total, so
+    // split it with Euclid: chrono wants whole seconds plus 0..1e9 nanoseconds.
     let published_at = entry.published.or(entry.updated).and_then(|date| {
         let instant = date.timestamp().as_nanosecond();
         DateTime::from_timestamp(
@@ -331,8 +331,6 @@ mod tests {
 
     #[test]
     fn test_atom_item_pub_date_before_the_epoch_keeps_its_instant() {
-        // jiff reports a negative subsecond for an instant before the epoch;
-        // the conversion must keep the date rather than dropping it.
         let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Test Channel</title>
