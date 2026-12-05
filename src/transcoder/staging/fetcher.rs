@@ -127,7 +127,11 @@ impl SourceStager {
         stream_url: &Url,
         dest: &Path,
     ) -> eyre::Result<StageReport> {
-        tokio::fs::File::create(dest).await?;
+        // Create synchronously, before the first await: the guard's drop
+        // deletes the file, and an asyncified create is a blocking-pool task
+        // that can outlive a cancelled stage — landing after the cleanup ran
+        // and stranding the file. See StagedFileGuard for the lifecycle.
+        std::fs::File::create(dest)?;
 
         let mut state = StageState::default();
 
