@@ -9,6 +9,7 @@ use cached::macros::concurrent_cached;
 use cached::AsyncRedisCache;
 use std::collections::HashMap;
 
+use chrono::DateTime;
 use eyre::eyre;
 use feed_rs::model::Feed;
 use futures::stream::{self, StreamExt};
@@ -137,12 +138,23 @@ fn episode_facts_from_atom_entry(
         .and_then(|media| media.thumbnails.first())
         .map(|thumbnail| thumbnail.image.uri.clone());
 
+    // feed-rs 3 dates are jiff; the shaper speaks chrono. Convert the instant,
+    // never the formatted text. Split it by Euclid: jiff's subsecond is signed
+    // before the epoch, chrono's must land in 0..1e9 after the second.
+    let published_at = entry.published.or(entry.updated).and_then(|date| {
+        let instant = date.timestamp().as_nanosecond();
+        DateTime::from_timestamp(
+            instant.div_euclid(1_000_000_000) as i64,
+            instant.rem_euclid(1_000_000_000) as u32,
+        )
+    });
+
     EpisodeFacts {
         title: entry.title.map(|title| title.content),
         description,
         guid: episode_identity::youtube_episode_guid_from_atom(entry.id.as_str(), link.as_deref()),
         link,
-        published_at: entry.published.or(entry.updated),
+        published_at,
         duration_seconds,
         image_url,
         author: (!channel_title.is_empty()).then(|| channel_title.to_string()),
@@ -314,6 +326,34 @@ mod tests {
             channel.items[1].pub_date().unwrap(),
             expected.as_str(),
             "pubDate must fall back to <updated> when <published> is missing"
+        );
+    }
+
+    #[test]
+    fn test_atom_item_pub_date_before_the_epoch_keeps_its_instant() {
+        // jiff reports a negative subsecond for an instant before the epoch;
+        // the conversion must keep the date rather than dropping it.
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Channel</title>
+  <id>urn:test</id>
+  <updated>1969-12-31T23:59:59+00:00</updated>
+  <entry>
+    <id>yt:video:old1</id>
+    <title>Old Video</title>
+    <published>1969-12-31T23:59:59.5+00:00</published>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=old1"/>
+  </entry>
+</feed>"#;
+        let channel = convert_fixture(atom);
+        let expected = chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59+00:00")
+            .unwrap()
+            .to_rfc2822()
+            .to_string();
+        assert_eq!(
+            channel.items[0].pub_date().unwrap(),
+            expected.as_str(),
+            "a pre-epoch pubDate keeps its date (RFC 2822 emits no subseconds)"
         );
     }
 
