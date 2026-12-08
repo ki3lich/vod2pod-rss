@@ -52,7 +52,9 @@ iso8601-duration = "=0.2.0"
 chrono = "=0.4.45"
 chrono-tz = "=0.10.4"
 feed-rs = "=3.1.0"
-rustls = { version = "=0.23.48", default-features = false, features = ["ring"] }
+# aws_lc_rs, not ring: rustls 0.23.48 deprecated ring's provider for having no
+# post-quantum key exchange, and reqwest already compiles aws-lc-rs anyway.
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 temp-env ={ version = "=0.3.6", features = ["async_closure"] }

@@ -7,9 +7,7 @@ use vod2pod_rss::{
 };
 
 fn main() -> std::io::Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls ring crypto provider");
+    vod2pod_rss::install_crypto_provider();
 
     actix_rt::System::new().block_on(async_main())
 }

@@ -9,12 +9,19 @@ pub mod rss_transcodizer;
 pub mod server;
 pub mod transcoder;
 
+/// Sets the process-wide rustls crypto provider, once, before any TLS connector is built.
+///
+/// aws-lc-rs, not ring: ring has no post-quantum key exchange (rustls 0.23.48 deprecated it).
+pub fn install_crypto_provider() {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("Failed to install rustls aws-lc-rs crypto provider");
+}
+
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn init_crypto_provider() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls ring crypto provider");
+    install_crypto_provider();
 }
 
 #[cfg(test)]
