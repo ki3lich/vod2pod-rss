@@ -73,26 +73,31 @@ FROM --platform=$TARGETPLATFORM debian:${DEBIAN_CODENAME}-slim AS app
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 
+# Bumped by the `denoland/deno` custom manager in .renovaterc.json5; the `v` in
+# the release tag is added at the URL.
+ARG DENO_VERSION=2.9.9
+
 RUN echo "I am running on $BUILDPLATFORM, building for $TARGETPLATFORM"
 COPY requirements.txt ./
-# Install ffmpeg and yt-dlp
+# Install ffmpeg, yt-dlp and deno
 RUN apt-get update && \
     apt-get install -y --no-install-recommends unzip python3 curl ca-certificates ffmpeg && \
     export YT_DLP_VERSION=$(cat requirements.txt | grep yt-dlp | cut -d "=" -f3 | awk -F. '{printf "%d.%02d.%02d\n", $1, $2, $3}') && \
     curl -L https://github.com/yt-dlp/yt-dlp/releases/download/$YT_DLP_VERSION/yt-dlp -o /usr/local/bin/yt-dlp && \
     chmod a+rx /usr/local/bin/yt-dlp && \
-    curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o deno.zip && \
-    unzip deno.zip -d /usr/local/bin && \
-    rm deno.zip && \
-    apt-get -y purge curl && \
-    apt-get -y purge unzip && \
-    apt-get -y autoremove && \
-    apt-get -y clean && \
-    rm -rf /var/lib/apt/lists/*
-
-# Try to install deno with install script, do not fail if it does not work
-RUN apt-get update && apt-get install -y unzip curl ca-certificates && \
-    curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh || true && \
+    case "$TARGETPLATFORM" in \
+        linux/amd64) deno_target=x86_64-unknown-linux-gnu ;; \
+        linux/arm64) deno_target=aarch64-unknown-linux-gnu ;; \
+        *) deno_target= ;; \
+    esac && \
+    if [ -z "$deno_target" ]; then \
+        echo "no deno build for $TARGETPLATFORM" 1>&2 ; \
+    else \
+        curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${deno_target}.zip" -o deno.zip && \
+        unzip deno.zip -d /usr/local/bin && \
+        chmod a+rx /usr/local/bin/deno && \
+        rm deno.zip ; \
+    fi && \
     apt-get -y purge curl && \
     apt-get -y purge unzip && \
     apt-get -y autoremove && \
@@ -104,8 +109,11 @@ COPY --from=builder /app/templates/ ./templates
 
 RUN if deno --version; then \
         echo "deno runs correctly"; \
+    elif [ "$TARGETPLATFORM" = "linux/amd64" ] || [ "$TARGETPLATFORM" = "linux/arm64" ]; then \
+        echo "deno did not install" 1>&2; \
+        exit 1; \
     else \
-        echo "deno not available"; \
+        echo "deno has no $TARGETPLATFORM build; this image runs without it" 1>&2; \
     fi
 
 RUN if vod2pod --version; then \

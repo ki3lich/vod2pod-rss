@@ -14,7 +14,7 @@
     ":timezone(Europe/Warsaw)",
   ],
   // cargo-chef tags aren't version-first, so Docker versioning skips them as
-  // invalid-value; this manager tracks the rust version inside the tag.
+  // invalid-value; the first manager tracks the rust version inside the tag.
   customManagers: [
     {
       customType: "regex",
@@ -26,6 +26,15 @@
       datasourceTemplate: "docker",
       versioningTemplate: "semver-coerced",
       extractVersionTemplate: "^latest-rust-(?<version>\\d+(?:\\.\\d+)*)-[a-z]+$",
+    },
+    // Nothing else sees deno: the image downloads it straight from GitHub releases.
+    {
+      customType: "regex",
+      fileMatch: ["(^|/)Dockerfile$"],
+      matchStrings: ["ARG DENO_VERSION=(?<currentValue>\\d+(?:\\.\\d+)*)"],
+      depNameTemplate: "denoland/deno",
+      datasourceTemplate: "github-releases",
+      versioningTemplate: "semver-coerced",
     },
   ],
   packageRules: [
@@ -47,7 +56,19 @@
       matchPackageNames: ["debian"],
       enabled: false,
     },
+    {
+      // The mise manager sends ffmpeg to the conda datasource, which has no
+      // ffmpeg: the lookup fails on every run and nothing can be proposed.
+      description: "ffmpeg is not conda-trackable: its pin follows the runtime image's codename",
+      matchManagers: ["mise"],
+      matchPackageNames: ["ffmpeg"],
+      enabled: false,
+    },
   ],
+  // Off in its own manager config; docs/agents/tooling.md#renovate has the switch.
+  "pre-commit": {
+    enabled: true,
+  },
   dependencyDashboardTitle: "Renovate Dashboard 🤖",
   suppressNotifications: [
     "prEditedNotification",

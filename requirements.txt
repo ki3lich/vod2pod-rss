@@ -1,2 +1,2 @@
-# this is only used to track the version in the Dockerfile and with depend-a-bot
+# this is only used to track the version in the Dockerfile; Renovate keeps it current
 yt-dlp==2026.12.6

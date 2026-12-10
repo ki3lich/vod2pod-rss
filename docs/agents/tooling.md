@@ -17,6 +17,13 @@ Dockerfile tag, `grep -n -A20 '"regex": \[' /tmp/rn.log` shows the extracted dep
 read every dep's `skipReason`: `invalid-value` means the tag is not
 version-first, so it never gets a PR.
 
+Two Renovate traps. A manager disabled in its own defaultConfig (`pre-commit`
+is one) turns on only through a top-level key named after it —
+`"pre-commit": { enabled: true }` or the `:enablePreCommit` preset — never
+through a `packageRules` entry or `--enabled-managers`. And "Pending Status
+Checks" also holds `minimumReleaseAge`-blocked updates: their branch result is
+`pending`, so a release a day old there is too young, not stuck in CI.
+
 ## Cargo lookup probes
 
 An empty `"updates": []` for the dep you just filtered proves nothing: the run
