@@ -35,6 +35,15 @@ pub const STAGED_FILE_PREFIX: &str = "vod2pod-stage-";
 /// connection without stretching the stage.
 const STAGE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
+/// How many leading bytes of a staged body decide its name: `#EXTM3U`, the
+/// playlist probe's own precondition.
+const STAGED_HEAD_BYTES: usize = 7;
+
+/// The suffix a staged body's own first bytes call for, if any (ADR 0006).
+fn staged_suffix_for(head: &[u8]) -> Option<&'static str> {
+    head.starts_with(b"#EXTM3U").then_some("m3u8")
+}
+
 /// One shared connection pool for all staged fetches: `Client::clone` is an
 /// Arc over the pool, so per-request [`StagingCheckStage`]s reuse connections.
 fn shared_client() -> Client {
@@ -195,7 +204,7 @@ impl StagingCheckStage {
 #[async_trait]
 impl CheckStage for StagingCheckStage {
     async fn check(&self, stream_url: &reqwest::Url) -> eyre::Result<Option<StagedFileGuard>> {
-        let guard = StagedFileGuard::reserve_in(&self.temp_dir);
+        let mut guard = StagedFileGuard::reserve_in(&self.temp_dir);
         let stager = SourceStager::new(self.client.clone(), self.limits);
         let started = Instant::now();
         // The total stage deadline is the engine's ([`SourceStager::stage_to`]
@@ -209,6 +218,7 @@ impl CheckStage for StagingCheckStage {
                 return Err(e);
             }
         };
+        guard.name_for_its_content();
         let elapsed = started.elapsed();
         let secs = elapsed.as_secs_f64().max(0.001);
         info!(
@@ -256,6 +266,39 @@ impl StagedFileGuard {
     #[cfg(test)]
     pub fn adopt(path: PathBuf) -> Self {
         Self { path: Some(path) }
+    }
+
+    /// Name the staged file after what its own bytes declare, so the demuxer
+    /// can identify a playlist by name (ADR 0006). A read or a rename that
+    /// fails leaves the reserved name alone: ffmpeg's complaint about the file
+    /// beats a guessed name.
+    fn name_for_its_content(&mut self) {
+        let Some(reserved) = self.path.clone() else {
+            return;
+        };
+        let mut head = [0u8; STAGED_HEAD_BYTES];
+        let suffix = match std::fs::File::open(&reserved)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        {
+            // A body shorter than the prefix cannot be a playlist.
+            Ok(()) => staged_suffix_for(&head),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            Err(e) => {
+                warn!("could not read the head of {}: {e}", reserved.display());
+                None
+            }
+        };
+        let Some(suffix) = suffix else {
+            return;
+        };
+        let named = reserved.with_extension(suffix);
+        match std::fs::rename(&reserved, &named) {
+            Ok(()) => self.path = Some(named),
+            Err(e) => warn!(
+                "could not name {} after its content: {e}",
+                reserved.display()
+            ),
+        }
     }
 
     /// The reserved path — the staged fetch writes here, and the
@@ -370,6 +413,93 @@ mod test {
                 .map(|e| e.path())
                 .collect()
         }
+    }
+
+    #[test]
+    fn the_suffix_follows_the_staged_bodys_own_first_bytes() {
+        // Only a body that opens with the playlist tag is named a playlist:
+        // the suffix is a claim about content, so a media body keeps the
+        // reserved name.
+        assert_eq!(
+            staged_suffix_for(b"#EXTM3U\n#EXT-X-VERSION:3\n"),
+            Some("m3u8")
+        );
+        assert_eq!(staged_suffix_for(b"#EXTM3U"), Some("m3u8"));
+        assert_eq!(staged_suffix_for(b"\xff\xfb\x90\x64\x00\x00\x00"), None);
+        assert_eq!(staged_suffix_for(b"#EXTM3"), None);
+        assert_eq!(staged_suffix_for(b""), None);
+    }
+
+    #[tokio::test]
+    async fn a_staged_playlist_is_named_as_one() {
+        // The stage reserves a UUID name; a playlist body must leave it named
+        // for what it is, or ffmpeg refuses to probe it (ADR 0006).
+        let body = b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-ENDLIST\n".to_vec();
+        let (test, origin) = TestStage::new(
+            OriginScript {
+                content_override: Some(body.clone()),
+                ..OriginScript::default()
+            },
+            body.len(),
+        );
+
+        let staged = test
+            .stage
+            .check(&origin.url())
+            .await
+            .expect("staging a playlist must succeed")
+            .expect("the staging stage hands back a file");
+        assert_eq!(
+            staged.path().extension().and_then(|e| e.to_str()),
+            Some("m3u8")
+        );
+        assert_eq!(std::fs::read(staged.path()).unwrap(), body);
+
+        // The renamed file still carries the prefix the startup sweep and the
+        // guard's own deletion key on.
+        assert!(staged
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(STAGED_FILE_PREFIX));
+        drop(staged);
+        assert!(
+            test.staged_files().is_empty(),
+            "the renamed file dies with the guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_naming_failure_keeps_the_reserved_name_and_the_stage() {
+        // Naming is best-effort by design: a head that cannot be read, or a
+        // rename that cannot land, leaves the UUID name in place and lets the
+        // transcode fail on ffmpeg's own complaint. Neither branch may fail the
+        // stage.
+        let dir = crate::test_support::TempDir::new("naming-failure");
+
+        // A guard whose file was never written: the head read fails.
+        let mut missing = StagedFileGuard::reserve_in(dir.path());
+        let reserved = missing.path().to_path_buf();
+        missing.name_for_its_content();
+        assert_eq!(
+            missing.path(),
+            reserved,
+            "an unreadable head renames nothing"
+        );
+
+        // A playlist body whose `.m3u8` name is already taken by a directory:
+        // the rename fails.
+        let mut blocked = StagedFileGuard::reserve_in(dir.path());
+        let reserved = blocked.path().to_path_buf();
+        std::fs::write(&reserved, b"#EXTM3U\n#EXT-X-ENDLIST\n").unwrap();
+        std::fs::create_dir(reserved.with_extension("m3u8")).unwrap();
+        blocked.name_for_its_content();
+        assert_eq!(
+            blocked.path(),
+            reserved,
+            "a failed rename keeps the reserved name"
+        );
     }
 
     #[tokio::test]

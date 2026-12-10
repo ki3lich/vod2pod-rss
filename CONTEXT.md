@@ -130,7 +130,8 @@ disagree, one of them is wrong — fix it before moving on.
   Byte-verified means every byte range was served in full against the
   **Origin Total**; ffmpeg never sees a staged file that failed verification.
   On the Open-ended Fallback there is no declared total — verification there
-  is the body's clean end, and the received count is the truth.
+  is the body's clean end, and the received count is the truth. A Staged
+  Source's name carries the format its own bytes declare (ADR 0006).
 - **Direct Media Source**: a provider whose resolved Stream URL is the media
   bytes themselves (YouTube's googlevideo URL) — the only kind a Source
   Stage can fetch. Manifest-based providers (PeerTube's

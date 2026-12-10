@@ -509,6 +509,7 @@ mod test {
 
     // ---- staged end-to-end (issue #170) ----
 
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -606,6 +607,64 @@ mod test {
             }
         }
         out
+    }
+
+    /// An HLS fixture: `seconds` of 32k mp3 in one-second mpegts segments,
+    /// in a unique temp dir. Returns the dir and the sorted segment names.
+    fn hls_fixture(label: &str, seconds: u32) -> (PathBuf, Vec<String>) {
+        let dir =
+            std::env::temp_dir().join(format!("vod2pod-test-hls-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:duration={seconds}"),
+                "-acodec",
+                "libmp3lame",
+                "-ab",
+                "32k",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_format",
+                "mpegts",
+                dir.join("seg%03d.ts").to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be available to run this test");
+        assert!(generated.success(), "failed to generate the HLS fixture");
+        let mut segments: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("seg") && name.ends_with(".ts"))
+            .collect();
+        segments.sort();
+        assert!(
+            segments.len() >= seconds as usize,
+            "the fixture needs segments to fetch, got {segments:?}"
+        );
+        (dir, segments)
+    }
+
+    /// The playlist text for a generated fixture, its segments addressed by
+    /// `segment_url` — `file://` for a local read, or an origin's HTTP base.
+    fn hls_playlist(segments: &[String], segment_url: impl Fn(&str) -> String) -> String {
+        let mut playlist = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n\
+             #EXT-X-PLAYLIST-TYPE:VOD\n",
+        );
+        for segment in segments {
+            playlist.push_str(&format!("#EXTINF:1.000000,\n{}\n", segment_url(segment)));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        playlist
     }
 
     #[tokio::test]
@@ -1129,57 +1188,12 @@ mod test {
         // the last bytes because ffmpeg logged a recoverable refused
         // connection reuse (see ADR 0005) and the pump took stderr text as a
         // verdict. This transfer must complete whatever ffmpeg narrates.
-        let fixture_dir =
-            std::env::temp_dir().join(format!("vod2pod-test-diagnostics-{}", std::process::id()));
-        std::fs::create_dir_all(&fixture_dir).unwrap();
-        let generated = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=8",
-                "-acodec",
-                "libmp3lame",
-                "-ab",
-                "32k",
-                "-f",
-                "segment",
-                "-segment_time",
-                "1",
-                "-segment_format",
-                "mpegts",
-                fixture_dir.join("seg%03d.ts").to_str().unwrap(),
-            ])
-            .status()
-            .expect("ffmpeg must be available to run this test");
-        assert!(generated.success(), "failed to generate the HLS fixture");
-
-        let mut segments: Vec<String> = std::fs::read_dir(&fixture_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .filter(|name| name.starts_with("seg") && name.ends_with(".ts"))
-            .collect();
-        segments.sort();
-        assert!(
-            segments.len() >= 8,
-            "the fixture needs segments to fetch, got {segments:?}"
-        );
+        let (fixture_dir, segments) = hls_fixture("diagnostics", 8);
 
         let edge = RedirectingEdge::start(fixture_dir.clone());
-        let mut playlist = String::from(
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
-        );
-        for segment in &segments {
-            playlist.push_str(&format!(
-                "#EXTINF:1.000000,\nhttp://127.0.0.1:{}/redirect/{segment}\n",
-                edge.port
-            ));
-        }
-        playlist.push_str("#EXT-X-ENDLIST\n");
+        let playlist = hls_playlist(&segments, |segment| {
+            format!("http://127.0.0.1:{}/redirect/{segment}", edge.port)
+        });
         let playlist_path = fixture_dir.join("index.m3u8");
         std::fs::write(&playlist_path, playlist).unwrap();
 
@@ -1227,6 +1241,60 @@ mod test {
         assert_eq!(
             ok_bytes, expected_bytes_count,
             "the whole declared length must be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_staged_playlist_transcodes_under_its_own_name() {
+        // Real incident (2026-12-10): after the image moved to trixie, every
+        // download of the two episodes died at 0 bytes, because ffmpeg refuses
+        // a playlist whose UUID name, mime type and URL all say nothing (ADR
+        // 0006). The name the stage gives it is what makes this transfer run.
+        let (fixture_dir, segments) = hls_fixture("staged-playlist", 8);
+        let playlist = hls_playlist(&segments, |segment| {
+            Url::from_file_path(fixture_dir.join(segment))
+                .expect("the fixture segment path must make a file URL")
+                .to_string()
+        });
+        let origin = ScriptedOrigin::start(
+            0,
+            OriginScript {
+                content_override: Some(playlist.into_bytes()),
+                ..OriginScript::default()
+            },
+        );
+        let (staging, _stage_dir) = test_staging(1024 * 1024);
+        let resolver = e2e_resolver(origin.url(), staging, stage_gate_of(2));
+
+        let staged = match resolver
+            .resolve(&e2e_media_url())
+            .await
+            .expect("the playlist must stage")
+        {
+            ResolvedSource::StagedFile(guard) => guard,
+            other => panic!("a playlist source must stage, got {other:?}"),
+        };
+        let staged_path = staged.path().to_path_buf();
+        let audio = collect_transcode(
+            Transcoder::with_request(
+                &e2e_request(8),
+                &FixedResolver(FixedSource::Staged(staged_path.clone())),
+            )
+            .await
+            .expect("a staged source must build the transcoder")
+            .get_transcode_stream(),
+        )
+        .await;
+        std::fs::remove_dir_all(&fixture_dir).ok();
+        assert_eq!(
+            audio.len(),
+            e2e_expected_bytes(8),
+            "the transcode must deliver its declared length"
+        );
+        assert_eq!(
+            staged_path.extension().and_then(|ext| ext.to_str()),
+            Some("m3u8"),
+            "a staged playlist is named for what it is, or ffmpeg will not probe it"
         );
     }
 }
