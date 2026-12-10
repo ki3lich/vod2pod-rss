@@ -109,6 +109,16 @@ disagree, one of them is wrong — fix it before moving on.
   deadline — is derived by the request itself (`TranscodeRequest` in
   code, issue #184); the route only shapes HTTP around the derived value,
   and no hand-off fact is computed by the caller.
+- **Transcode Verdict**: how a Transcode ends — **Completed** (the whole
+  declared byte count reached the client), **Failed** (ffmpeg exited
+  non-zero, or its output ended past the shortfall tolerance of the declared
+  length), or **Aborted** (the client went away). Decided by the delivered
+  bytes and ffmpeg's exit status, never by the text ffmpeg logged (ADR 0005).
+- **ffmpeg Diagnostics**: the stderr stream ffmpeg writes while transcoding —
+  operator evidence about how it got on, printed to the log with its volume
+  capped per transfer. Never a Transcode Verdict: ffmpeg reports recoverable
+  conditions at error level, so a diagnostic line is not a failure (ADR
+  0005).
 
 ## Source staging
 

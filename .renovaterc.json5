@@ -35,6 +35,18 @@
       matchPackageNames: ["lukemathwalker/cargo-chef"],
       enabled: false,
     },
+    {
+      // `debian:${DEBIAN_CODENAME}-slim` is not Renovate-trackable, and no rule
+      // here can make it so: a codename has no version to rank (the dep comes
+      // back `invalid-value`), and `pinDigests` resolves the ARG to
+      // `debian:trixie-slim`, a string the Dockerfile does not contain — so the
+      // pin could never be applied or refreshed. Explicit off, so nobody adds
+      // pinning here expecting it to work.
+      description: "The runtime base image is unversioned: its codename is bumped by hand",
+      matchManagers: ["dockerfile"],
+      matchPackageNames: ["debian"],
+      enabled: false,
+    },
   ],
   dependencyDashboardTitle: "Renovate Dashboard 🤖",
   suppressNotifications: [

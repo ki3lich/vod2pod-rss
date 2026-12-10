@@ -1007,4 +1007,226 @@ mod test {
             .count();
         assert_eq!(left, 0, "every staged file dies with its transcode");
     }
+
+    // ---- ffmpeg diagnostics are not a verdict (ADR 0005) ----
+
+    /// A scripted HLS edge in the shape that produces ffmpeg's *recoverable*
+    /// "Cannot reuse HTTP connection for different host" diagnostic: the
+    /// playlist names `127.0.0.1`, every segment request there is answered
+    /// with a 302 to `127.0.0.2`, and the connection's host no longer matches
+    /// the next playlist URL. Redirects are counted so a test can prove the
+    /// path was exercised — ffmpeg's *logging* of the diagnostic is version
+    /// dependent, the redirect is not.
+    struct RedirectingEdge {
+        port: u16,
+        redirects: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        accept: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RedirectingEdge {
+        fn start(dir: std::path::PathBuf) -> Self {
+            let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let redirects = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (redirects_thread, stop_thread) = (redirects.clone(), stop.clone());
+            let accept = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).ok();
+                            let (dir, redirects) = (dir.clone(), redirects_thread.clone());
+                            std::thread::spawn(move || {
+                                serve_edge_connection(stream, &dir, &redirects)
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                redirects,
+                stop,
+                accept: Some(accept),
+            }
+        }
+    }
+
+    impl Drop for RedirectingEdge {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+        }
+    }
+
+    /// One keep-alive connection of the edge: `/redirect/<name>` answers the
+    /// 302 to the second loopback host, any other path is served from `dir`.
+    fn serve_edge_connection(
+        mut stream: std::net::TcpStream,
+        dir: &std::path::Path,
+        redirects: &AtomicUsize,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                    return;
+                }
+                if header.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let response = match path.strip_prefix("/redirect/") {
+                Some(segment) => {
+                    redirects.fetch_add(1, Ordering::SeqCst);
+                    let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{port}/{segment}\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .into_bytes()
+                }
+                None => match std::fs::read(dir.join(path.trim_start_matches('/'))) {
+                    Ok(body) => {
+                        let mut response =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                                .into_bytes();
+                        response.extend_from_slice(&body);
+                        response
+                    }
+                    Err(_) => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                },
+            };
+            if stream.write_all(&response).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+        }
+    }
+
+    #[test]
+    fn transcode_stream_completes_through_ffmpeg_diagnostics() {
+        // Real incident (2026-12-10, two episodes): every download died on
+        // the last bytes because ffmpeg logged a recoverable refused
+        // connection reuse (see ADR 0005) and the pump took stderr text as a
+        // verdict. This transfer must complete whatever ffmpeg narrates.
+        let fixture_dir =
+            std::env::temp_dir().join(format!("vod2pod-test-diagnostics-{}", std::process::id()));
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=8",
+                "-acodec",
+                "libmp3lame",
+                "-ab",
+                "32k",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_format",
+                "mpegts",
+                fixture_dir.join("seg%03d.ts").to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be available to run this test");
+        assert!(generated.success(), "failed to generate the HLS fixture");
+
+        let mut segments: Vec<String> = std::fs::read_dir(&fixture_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("seg") && name.ends_with(".ts"))
+            .collect();
+        segments.sort();
+        assert!(
+            segments.len() >= 8,
+            "the fixture needs segments to fetch, got {segments:?}"
+        );
+
+        let edge = RedirectingEdge::start(fixture_dir.clone());
+        let mut playlist = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+        );
+        for segment in &segments {
+            playlist.push_str(&format!(
+                "#EXTINF:1.000000,\nhttp://127.0.0.1:{}/redirect/{segment}\n",
+                edge.port
+            ));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        let playlist_path = fixture_dir.join("index.m3u8");
+        std::fs::write(&playlist_path, playlist).unwrap();
+
+        let url = Url::from_file_path(&playlist_path).unwrap();
+        // 8 s is what the source holds, as feed metadata would state it; the
+        // segmenter emits one short trailing segment too, so ffmpeg delivers a
+        // little more and the transfer truncates at the declaration.
+        let request = TranscodeRequest::new(url.clone(), 8, 32, None, 600, AudioCodec::MP3)
+            .expect("a whole-stream request of a positive length must build");
+        let expected_bytes_count = request.window.expected_bytes;
+        let transcoder = futures::executor::block_on(async {
+            Transcoder::with_request(&request, &FixedResolver(FixedSource::Url(url)))
+                .await
+                .expect("a file-URL request must build the transcoder")
+        });
+
+        use futures::StreamExt;
+        let mut stream = transcoder.get_transcode_stream();
+        let mut ok_bytes = 0usize;
+        let mut stream_err = None;
+        futures::executor::block_on(async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(bytes) => ok_bytes += bytes.len(),
+                    Err(e) => {
+                        stream_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        });
+        let redirects = edge.redirects.load(Ordering::SeqCst);
+        drop(edge);
+        std::fs::remove_dir_all(&fixture_dir).ok();
+
+        assert!(
+            redirects > 0,
+            "the fixture must exercise the redirect that provokes the diagnostic"
+        );
+        assert!(
+            stream_err.is_none(),
+            "ffmpeg's diagnostics are not a verdict: the transfer must complete, \
+             got {stream_err:?} after {ok_bytes} bytes"
+        );
+        assert_eq!(
+            ok_bytes, expected_bytes_count,
+            "the whole declared length must be delivered"
+        );
+    }
 }

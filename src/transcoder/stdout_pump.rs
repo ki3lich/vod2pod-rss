@@ -1,13 +1,16 @@
 //! The stdout pump: forwarding ffmpeg's transcoded stdout to the client
-//! channel, and enforcing the stderr policy.
+//! channel, and forwarding ffmpeg's stderr to the operator log.
 //!
-//! Every decision lives in one pure function ([`next_pump_decision`]); the
-//! thread bodies are thin executors that observe, decide, and act — no
-//! policy of their own.
+//! Two signals, two jobs. The transfer's verdict comes from the delivered
+//! bytes and ffmpeg's exit status ([`next_pump_decision`], ADR 0005); the
+//! stderr stream is diagnostics, capped per transfer, and never a verdict
+//! ([`diagnostic_of`]). Both decisions live in pure functions; the thread
+//! bodies are thin executors that observe, decide, and act — no policy of
+//! their own.
 
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use actix_web::web::Bytes;
 use log::{debug, error, info, warn};
@@ -28,6 +31,14 @@ pub(super) enum PumpObservation {
     Read(std::io::Result<usize>),
     /// The client channel rejected a forwarded chunk — the receiver is gone.
     ClientGone,
+    /// ffmpeg's own outcome, observed once its stdout reached EOF. The one
+    /// fact about the *process* rather than the byte stream, and with the
+    /// delivered bytes the whole of the verdict (ADR 0005).
+    ChildExited(std::process::ExitStatus),
+    /// The exit grace elapsed after stdout EOF and the pump killed the child,
+    /// so the status is the pump's own doing and says nothing about the
+    /// stream: the delivered bytes decide alone.
+    ExitGraceExpired,
 }
 
 /// The declared transfer length and the pump's running counters. The
@@ -62,6 +73,11 @@ pub(super) enum PumpDecision {
     /// `remaining` bytes of the just-read buffer, then end the transfer —
     /// the declared length is fulfilled exactly.
     Truncate { remaining: usize },
+    /// stdout reached EOF: wait for ffmpeg to exit (bounded by the exit
+    /// grace) and decide the ending on the outcome. EOF alone is not a
+    /// verdict — a complete byte stream says nothing about how the process
+    /// ended.
+    AwaitExit,
     /// Clean EOF within the shortfall tolerance (see
     /// [`MAX_OK_SHORTFALL_RATIO`]): pad `padding` NUL bytes up to the
     /// declared length, then end the transfer as complete.
@@ -118,6 +134,43 @@ pub(super) fn next_pump_decision(
         }
         PumpObservation::Read(Err(e)) => (PumpDecision::Fail(e), state),
         PumpObservation::ClientGone => (PumpDecision::Kill, state),
+        // The process outcome, and with the delivered bytes the whole verdict.
+        // A non-zero exit fails the transfer however complete the stream
+        // looks: ffmpeg disowned what it wrote, and a full-length body a
+        // podcatcher cannot decode is exactly the cached-garbage failure the
+        // shortfall rule exists to prevent. A clean exit falls through to the
+        // byte shortfall.
+        PumpObservation::ChildExited(status) if !status.success() => (
+            PumpDecision::Fail(std::io::Error::other(format!(
+                "ffmpeg exited with {status} after {} of {} bytes",
+                state.sent_bytes_count, state.expected_bytes_count
+            ))),
+            state,
+        ),
+        // The pump killed a child that outlived the exit grace, so its status
+        // is the pump's own doing: judge the stream by its bytes alone, or a
+        // slow reap would fail a transfer that delivered everything.
+        PumpObservation::ChildExited(_) | PumpObservation::ExitGraceExpired => {
+            // A clean exit is not evidence of a whole stream: an input that
+            // dies early closes the pipe exactly like a finished one and
+            // ffmpeg exits 0. Only the shortfall separates them. Inside
+            // MAX_OK_SHORTFALL_RATIO this is a finished, slightly-short stream
+            // and keeps the historical padding; beyond it the upstream ended
+            // prematurely, and padding would hand out a full-length body of
+            // mostly NUL bytes that podcatchers cache and cannot play — a
+            // broken transfer beats cached zeros, so fail it.
+            let shortfall = state.expected_bytes_count - state.sent_bytes_count;
+            if shortfall as f64 > state.expected_bytes_count as f64 * MAX_OK_SHORTFALL_RATIO {
+                return (
+                    PumpDecision::Fail(std::io::Error::other(format!(
+                        "media stream ended prematurely: got {} of {} bytes",
+                        state.sent_bytes_count, state.expected_bytes_count
+                    ))),
+                    state,
+                );
+            }
+            (PumpDecision::Pad { padding: shortfall }, state)
+        }
         PumpObservation::Read(Ok(read_bytes)) => {
             // Any successful read restarts the interruption budget: only
             // *consecutive* interruptions may exhaust it, so isolated
@@ -128,30 +181,10 @@ pub(super) fn next_pump_decision(
                 ..state
             };
             if read_bytes == 0 {
-                // An input that dies early is indistinguishable from a finished
-                // one at the stdout level: both close the pipe, and ffmpeg
-                // exits 0 with an empty stderr. Only the byte shortfall tells
-                // them apart. Within MAX_OK_SHORTFALL_RATIO the EOF is a
-                // finished, slightly-shorter-than-declared stream (encoder
-                // overhead, duration rounding) and keeps the historical
-                // padding; beyond it the upstream ended prematurely, and
-                // padding would yield a full-length 200 of mostly NUL bytes
-                // that podcatchers cache and then fail to play — fail the
-                // stream instead so the client sees a broken transfer and
-                // retries later. Tail ranges mapping past the real end of a
-                // shorter-than-declared stream land on the same error path on
-                // purpose: a broken transfer beats cached zeros.
-                let shortfall = state.expected_bytes_count - state.sent_bytes_count;
-                if shortfall as f64 > state.expected_bytes_count as f64 * MAX_OK_SHORTFALL_RATIO {
-                    return (
-                        PumpDecision::Fail(std::io::Error::other(format!(
-                            "media stream ended prematurely: got {} of {} bytes",
-                            state.sent_bytes_count, state.expected_bytes_count
-                        ))),
-                        state,
-                    );
-                }
-                return (PumpDecision::Pad { padding: shortfall }, state);
+                // EOF is not the verdict (ADR 0005): a complete byte stream
+                // can still come from a process that then disowns it. Ask for
+                // the outcome.
+                return (PumpDecision::AwaitExit, state);
             }
             if state.sent_bytes_count + read_bytes > state.expected_bytes_count {
                 // The declared length is the transfer's total: hand over only
@@ -176,36 +209,50 @@ pub(super) fn next_pump_decision(
     }
 }
 
-/// The stderr policy, named: ANY line ffmpeg writes to stderr fails the
-/// stream. ffmpeg runs with `-loglevel error`, so stderr stays silent unless
-/// something is genuinely wrong — there is no severity ranking and no line
-/// is ever ignored; the first line surfaced becomes the transfer's
-/// terminating error. A closed stderr (EOF) is the normal end of output,
-/// not an error.
-#[derive(Debug)]
-pub(super) enum StderrDecision {
+/// How many diagnostic lines per transfer reach the operator log. A single
+/// transfer was once logged as hundreds of concatenated lines; past this cap
+/// the rest are counted and reported in a summary instead.
+pub(super) const MAX_LOGGED_DIAGNOSTIC_LINES: usize = 20;
+
+/// What one stderr read means for the operator log — and only for the log.
+/// No variant can end a transfer: ffmpeg logs *recoverable* conditions at
+/// error level (a connection reuse it then works around, a retried segment),
+/// so the text says nothing about the delivered stream (ADR 0005).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Diagnostic {
+    /// Print this line and keep reading.
+    Log,
+    /// Past the cap: count it and keep reading.
+    Count,
     /// stderr reached EOF: ffmpeg said everything it had to say.
     Closed,
-    /// An ffmpeg error line: fail the stream with this error. The executor
-    /// keeps draining stderr so later lines still reach the operator's log.
-    Fail(std::io::Error),
-    /// Reading stderr itself failed: fail the stream with this error and
-    /// stop reading.
-    ReadFailed(std::io::Error),
+    /// Reading stderr failed: print the reason and stop reading.
+    Failed(String),
 }
 
-/// Decide what one stderr read means, per the stderr policy above.
-pub(super) fn stderr_read_decision(read: std::io::Result<String>) -> StderrDecision {
+/// Decide what one stderr read means, per the diagnostics policy above.
+/// `logged` is how many lines already reached the log this transfer.
+pub(super) fn diagnostic_of(read: std::io::Result<usize>, logged: usize) -> Diagnostic {
     match read {
-        // `read_to_string` reports EOF as zero bytes read: nothing written.
-        Ok(line) if line.is_empty() => StderrDecision::Closed,
-        Ok(line) => StderrDecision::Fail(std::io::Error::other(line)),
-        Err(e) => StderrDecision::ReadFailed(e),
+        // `read_line` reports EOF as zero bytes read: nothing written.
+        Ok(0) => Diagnostic::Closed,
+        Ok(_) if logged < MAX_LOGGED_DIAGNOSTIC_LINES => Diagnostic::Log,
+        Ok(_) => Diagnostic::Count,
+        Err(e) => Diagnostic::Failed(e.to_string()),
     }
 }
 
 /// How long to wait before retrying an `Interrupted` stdout read.
 const READ_INTERRUPT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// How long a child may take to exit after closing its stdout before the pump
+/// kills it. ffmpeg is done writing at that point and exits at once; the grace
+/// exists so a wedged process cannot pin a pump thread (and the request's
+/// channel) forever, not to wait for real work.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How often [`wait_bounded`] re-checks a child that has not exited yet.
+const EXIT_POLL: Duration = Duration::from_millis(25);
 
 /// Spawn the pump's two threads — the stdout forwarder (owns `child` and
 /// stops/reaps it when the transfer ends) and the stderr policy enforcer —
@@ -217,47 +264,56 @@ pub(super) fn spawn_pump_threads(
     tx: Sender<ChannelBytes>,
     expected_bytes_count: usize,
 ) {
-    let tx_stdout = tx.clone();
-    let tx_stderr = tx;
-
-    // stderr thread
-    std::thread::spawn(move || run_stderr_thread(stderr, tx_stderr));
+    // stderr thread: diagnostics only, so it holds no sender
+    std::thread::spawn(move || run_stderr_thread(stderr));
 
     // stdout thread
     std::thread::spawn(move || {
         pump_ffmpeg_stdout(
             stdout,
             child,
-            tx_stdout,
+            tx,
             expected_bytes_count,
             READ_INTERRUPT_BACKOFF,
         )
     });
 }
 
-/// The stderr thread: drain ffmpeg's stderr, deciding each read through
-/// [`stderr_read_decision`]. Error lines are surfaced — the first one ends
-/// the transfer at the client — and keep being logged for the operator; a
-/// read failure surfaces and stops.
-fn run_stderr_thread(mut err: impl Read, tx_stderr: Sender<ChannelBytes>) {
+/// The stderr thread: forward ffmpeg's diagnostics to the operator log as they
+/// arrive, deciding each line through [`diagnostic_of`]. Nothing here can end
+/// a transfer — the verdict is the pump's (ADR 0005).
+fn run_stderr_thread(err: impl Read) {
+    let mut reader = std::io::BufReader::new(err);
+    let mut line = String::new();
+    let mut logged = 0usize;
+    let mut counted = 0usize;
     loop {
-        let mut buf = String::new();
-        let read = err.read_to_string(&mut buf).map(|_| buf);
-        match stderr_read_decision(read) {
-            StderrDecision::Closed => {
+        line.clear();
+        let read = reader.read_line(&mut line);
+        match diagnostic_of(read, logged) {
+            Diagnostic::Log => {
+                warn!("ffmpeg: {}", line.trim_end());
+                logged += 1;
+            }
+            Diagnostic::Count => counted += 1,
+            Diagnostic::Closed => {
                 debug!("ffmpeg stderr closed");
                 break;
             }
-            StderrDecision::Fail(e) => {
-                error!("{e}");
-                let _ = tx_stderr.blocking_send(Err(e));
-            }
-            StderrDecision::ReadFailed(e) => {
-                error!("failed to read from stderr: {e}");
-                let _ = tx_stderr.blocking_send(Err(e));
+            Diagnostic::Failed(reason) => {
+                error!("failed to read ffmpeg's diagnostics: {reason}");
                 break;
             }
         }
+    }
+    if counted > 0 {
+        // info, not debug: the summary is how an operator learns the transfer
+        // was noisier than the cap shows.
+        info!(
+            "ffmpeg diagnostics: {} lines, {} past the logging cap",
+            logged + counted,
+            counted
+        );
     }
 }
 
@@ -278,11 +334,30 @@ fn pump_ffmpeg_stdout<R: Read>(
     const BUFFER_SIZE: usize = 16384;
     let mut buff: [u8; BUFFER_SIZE] = [0; BUFFER_SIZE];
     let mut state = PumpState::start(expected_bytes_count);
+    // An observation the previous step produced rather than read, so the exit
+    // path runs through the same decide-then-act loop as every other step.
+    let mut pending: Option<PumpObservation> = None;
     loop {
-        let (decision, next_state) =
-            next_pump_decision(PumpObservation::Read(out.read(&mut buff)), state);
+        let observation = match pending.take() {
+            Some(observation) => observation,
+            None => PumpObservation::Read(out.read(&mut buff)),
+        };
+        let (decision, next_state) = next_pump_decision(observation, state);
         state = next_state;
         match decision {
+            PumpDecision::AwaitExit => {
+                pending = Some(match wait_bounded(&mut child, EXIT_GRACE, EXIT_POLL) {
+                    Some(status) => PumpObservation::ChildExited(status),
+                    None => {
+                        warn!(
+                            "ffmpeg did not exit within {EXIT_GRACE:?} of closing its stdout; \
+                             killing it and judging the stream by its bytes"
+                        );
+                        stop_child(&mut child);
+                        PumpObservation::ExitGraceExpired
+                    }
+                });
+            }
             PumpDecision::Continue { chunk_len } => {
                 if let Err(e) =
                     tx_stdout.blocking_send(Ok(Bytes::copy_from_slice(&buff[..chunk_len])))
@@ -331,6 +406,28 @@ fn pump_ffmpeg_stdout<R: Read>(
             PumpDecision::Retry => {
                 warn!("read was interrupted, retrying in {interrupt_backoff:?}");
                 sleep(interrupt_backoff);
+            }
+        }
+    }
+}
+
+/// Wait for the child to exit, giving up after `grace`. `None` means it was
+/// still running when the grace elapsed, or could not be polled at all, and
+/// the caller kills it and judges the stream by its bytes.
+fn wait_bounded(
+    child: &mut ChildGuard,
+    grace: Duration,
+    poll: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => sleep(poll),
+            Err(e) => {
+                warn!("could not poll ffmpeg's exit status: {e}");
+                return None;
             }
         }
     }
@@ -396,10 +493,15 @@ mod test {
         // Every interruption hit a fresh budget because every read restarted
         // it: the clean EOF lands as a complete transfer with no shortfall.
         assert_eq!(state.sent_bytes_count, expected);
-        let (decision, _) = next_pump_decision(PumpObservation::Read(Ok(0)), state);
+        let (decision, state) = next_pump_decision(PumpObservation::Read(Ok(0)), state);
+        assert!(
+            matches!(decision, PumpDecision::AwaitExit),
+            "EOF is not a verdict: the process outcome decides it, got {decision:?}"
+        );
+        let (decision, _) = next_pump_decision(PumpObservation::ChildExited(exited(0)), state);
         assert!(
             matches!(decision, PumpDecision::Pad { padding: 0 }),
-            "expected a complete transfer at EOF, got {decision:?}"
+            "expected a complete transfer, got {decision:?}"
         );
     }
 
@@ -610,40 +712,59 @@ mod test {
     }
 
     #[test]
-    fn stderr_eof_is_not_an_error() {
+    fn production_diagnostic_line_reaches_the_log() {
+        // The production line behind ADR 0005: ffmpeg logs a *recoverable*
+        // condition (the googlevideo edge redirects a segment to another host,
+        // the persistent connection is refused and a fresh one opened) at
+        // error level. Here it is a line to log; that it cannot fail a
+        // transfer is carried by the end-to-end pin, because this function's
+        // answer has no failure variant to assert on.
+        let line = "[https @ 0x55c6dcaf1140] Cannot reuse HTTP connection for different \
+                    host: rr3---sn-u2oxu-f5fer.googlevideo.com:-1 != \
+                    rr1---sn-x0gvoxu2a-f5fl.googlevideo.com:-1\n";
+        assert_eq!(
+            diagnostic_of(Ok(line.len()), 0),
+            Diagnostic::Log,
+            "a diagnostic line belongs in the operator log, not in a verdict"
+        );
+    }
+
+    #[test]
+    fn diagnostics_past_the_cap_are_counted_not_printed() {
+        // One failed transfer produced 268 such lines. Past the cap they are
+        // counted so the summary still reports their volume.
+        assert_eq!(
+            diagnostic_of(Ok(120), MAX_LOGGED_DIAGNOSTIC_LINES),
+            Diagnostic::Count
+        );
+        assert_eq!(
+            diagnostic_of(Ok(120), MAX_LOGGED_DIAGNOSTIC_LINES - 1),
+            Diagnostic::Log,
+            "the cap's last slot still prints"
+        );
+    }
+
+    #[test]
+    fn diagnostics_eof_ends_the_read() {
         // ffmpeg runs with `-loglevel error`: a closed stderr with nothing
-        // written is the normal end of output, not a problem.
-        assert!(matches!(
-            stderr_read_decision(Ok(String::new())),
-            StderrDecision::Closed
-        ));
+        // written is the normal end of output.
+        assert_eq!(diagnostic_of(Ok(0), 0), Diagnostic::Closed);
     }
 
     #[test]
-    fn stderr_error_line_fails_the_stream() {
-        // Any line ffmpeg writes to stderr is a genuine error and fails the
-        // stream — there is no severity ranking and no line is ignored.
-        let decision =
-            stderr_read_decision(Ok("Invalid data found when processing input\n".into()));
-        match decision {
-            StderrDecision::Fail(e) => assert!(
-                e.to_string().contains("Invalid data found"),
-                "the surfaced error must be the ffmpeg line itself, got: {e}"
-            ),
-            other => panic!("an ffmpeg error line must fail the stream, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn stderr_read_failure_fails_and_stops() {
-        // Failing to read stderr at all is not an ffmpeg error line, but it
-        // is still a failure — and there is nothing left to drain.
+    fn diagnostics_read_failure_ends_the_read() {
+        // A broken stderr pipe is a fault of the diagnostics channel, not
+        // evidence about the audio: the read stops, the transcode decides on
+        // its own terms.
         let read_failure =
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "synthetic stderr fault");
-        assert!(matches!(
-            stderr_read_decision(Err(read_failure)),
-            StderrDecision::ReadFailed(_)
-        ));
+        match diagnostic_of(Err(read_failure), 0) {
+            Diagnostic::Failed(reason) => assert!(
+                reason.contains("synthetic stderr fault"),
+                "the reason must carry the read error, got: {reason}"
+            ),
+            other => panic!("a diagnostics read failure must end the read, got {other:?}"),
+        }
     }
 
     #[test]
@@ -697,18 +818,29 @@ mod test {
         assert_eq!(state.sent_bytes_count, 400);
     }
 
+    /// The exit status of a real child with `code`, so the pins exercise the
+    /// type the pump actually observes rather than a stand-in.
+    fn exited(code: i32) -> std::process::ExitStatus {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+            .unwrap()
+    }
+
     #[test]
-    fn eof_beyond_shortfall_ratio_fails_the_transfer() {
+    fn shortfall_beyond_the_ratio_fails_after_ffmpeg_exits_cleanly() {
         // 900 short of 1000 is 90% — far beyond the tolerance: the upstream
         // ended prematurely, and padding would dress the corpse up as a
-        // full-length transfer.
+        // full-length transfer. ffmpeg exiting 0 does not save it: an input
+        // that closes early is indistinguishable from a finished one at the
+        // process level too, so the bytes carry the verdict.
         let state = PumpState {
             expected_bytes_count: 1000,
             sent_bytes_count: 100,
             interrupt_streak: 0,
         };
 
-        let (decision, _) = next_pump_decision(PumpObservation::Read(Ok(0)), state);
+        let (decision, _) = next_pump_decision(PumpObservation::ChildExited(exited(0)), state);
 
         match decision {
             PumpDecision::Fail(e) => assert!(
@@ -720,7 +852,7 @@ mod test {
     }
 
     #[test]
-    fn eof_within_shortfall_ratio_pads_to_the_declared_length() {
+    fn shortfall_within_the_ratio_pads_to_the_declared_length() {
         // 50 short of 1000 is 5% — inside the shortfall tolerance: a finished,
         // slightly-short stream, completed by padding rather than failed.
         let state = PumpState {
@@ -729,13 +861,78 @@ mod test {
             interrupt_streak: 0,
         };
 
-        let (decision, state) = next_pump_decision(PumpObservation::Read(Ok(0)), state);
+        let (decision, state) = next_pump_decision(PumpObservation::ChildExited(exited(0)), state);
 
         assert!(
             matches!(decision, PumpDecision::Pad { padding: 50 }),
             "expected padding of the 50-byte shortfall, got {decision:?}"
         );
         assert_eq!(state.sent_bytes_count, 950);
+    }
+
+    #[test]
+    fn eof_defers_the_verdict_to_the_process_outcome() {
+        // The bytes cannot decide the ending on their own: a stream can be
+        // complete while ffmpeg is still exiting. EOF asks for the process
+        // outcome, whatever the running counts say.
+        for (sent, expectation) in [(1000usize, "complete"), (100, "short")] {
+            let state = PumpState {
+                expected_bytes_count: 1000,
+                sent_bytes_count: sent,
+                interrupt_streak: 0,
+            };
+            let (decision, _) = next_pump_decision(PumpObservation::Read(Ok(0)), state);
+            assert!(
+                matches!(decision, PumpDecision::AwaitExit),
+                "a {expectation} stream must still wait for ffmpeg to exit, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_zero_exit_fails_a_complete_transfer() {
+        // The verdict this change exists for (ADR 0005): a full-length stream
+        // whose process then exits non-zero is a failed transfer — ffmpeg
+        // disowned the tail it produced, and a podcatcher that caches a
+        // full-length body it cannot decode skips the episode. The status,
+        // not the byte count, decides.
+        let state = PumpState {
+            expected_bytes_count: 1000,
+            sent_bytes_count: 1000,
+            interrupt_streak: 0,
+        };
+
+        let (decision, _) = next_pump_decision(PumpObservation::ChildExited(exited(1)), state);
+
+        match decision {
+            PumpDecision::Fail(e) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("exited"),
+                    "the failure must name the process outcome, got: {message}"
+                );
+            }
+            other => panic!("a non-zero exit must fail the transfer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_grace_expiry_judges_by_the_delivered_bytes() {
+        // A child that outlives the exit grace is killed by the pump, so its
+        // status says nothing about the stream: the bytes decide alone, or the
+        // pump would fail every transfer whose ffmpeg is slow to reap.
+        let state = PumpState {
+            expected_bytes_count: 1000,
+            sent_bytes_count: 950,
+            interrupt_streak: 0,
+        };
+
+        let (decision, _) = next_pump_decision(PumpObservation::ExitGraceExpired, state);
+
+        assert!(
+            matches!(decision, PumpDecision::Pad { padding: 50 }),
+            "a self-inflicted kill must not fail a complete stream, got {decision:?}"
+        );
     }
 
     #[test]

@@ -4,7 +4,11 @@
 # NOTE: DEBIAN_CODENAME is shared by the builder (cargo-chef) and runtime
 # (debian) base tags: the binary must be compiled against the same glibc as the
 # runtime image's, or it will not start ("GLIBC_x.y not found")
-ARG DEBIAN_CODENAME=bookworm
+#
+# trixie is the current stable; its ffmpeg (7.1) is what `.mise.toml` tracks, so
+# `make test` runs the ffmpeg that ships. Renovate cannot propose this bump —
+# see the `debian` rule in `.renovaterc.json5`.
+ARG DEBIAN_CODENAME=trixie
 FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-1.100.1-${DEBIAN_CODENAME} AS chef
 WORKDIR /app
 

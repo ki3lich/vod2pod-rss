@@ -1,5 +1,6 @@
 [tools]
 yt-dlp = "latest"
-# `make test` needs these.
-ffmpeg = "9.0.2"
+# `make test` needs these. ffmpeg tracks the runtime image's major/minor
+# (debian trixie ships 7.1), so the suite exercises the ffmpeg that ships.
+ffmpeg = "7.1.1"
 redis = "8.12.1"
