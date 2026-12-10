@@ -47,6 +47,23 @@ grep -n "failures:" -A 30 /tmp/build.log
 `--log-failed` returns that same whole log when the failing step is the job
 itself.
 
+## Transcode logs
+
+Logs written before ADR 0005 hold ffmpeg's **entire** stderr in one record —
+hundreds of `[https @ 0x…]` lines inside a single event, so `grep -c` counts lines
+and not events. Slice by event and cap the line width instead:
+
+```sh
+# every transfer's request and ending, one line each; the ending reads
+# "transcoded everything" (padded), "… in partial request" (truncated) or a failure
+grep -n 'processing transcode\|stdout_pump\]' <pod-log> | cut -c1-200
+```
+
+Since ADR 0005 each diagnostic is its own `ffmpeg: <line>` record, at most 20 per
+transfer, then an `ffmpeg diagnostics: N lines, M past the logging cap` summary.
+`<pod-log>` is whatever the deployment drains: `kubectl logs <pod> > /tmp/pod.log`
+or `docker compose logs > /tmp/pod.log`.
+
 ## pi-lens
 
 `.pi-lens.json` scopes the JSON rules (`json:519`, `json:528`) off `*.json5`,
