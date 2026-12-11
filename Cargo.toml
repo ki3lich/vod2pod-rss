@@ -20,7 +20,7 @@ google-youtube3 = "=7.0.0"
 google-apis-common = "=8.0.0"
 hyper-util = { version = "=0.1.21", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
 # cookies off: the service sets none, and cookie 0.16 repeats nonces after fork() (GHSA-8wcq-xq25-7fhm); re-enable when actix-web allows 0.18.3.
-actix-web = { version = "=4.21.0", default-features = false, features = [
+actix-web = { version = "=4.22.0", default-features = false, features = [
   "compat",
   "compress-brotli",
   "compress-gzip",
