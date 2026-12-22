@@ -75,7 +75,7 @@ ARG TARGETPLATFORM
 
 # Bumped by the `denoland/deno` custom manager in .renovaterc.json5; the `v` in
 # the release tag is added at the URL.
-ARG DENO_VERSION=2.9.9
+ARG DENO_VERSION=2.9.10
 
 RUN echo "I am running on $BUILDPLATFORM, building for $TARGETPLATFORM"
 COPY requirements.txt ./
