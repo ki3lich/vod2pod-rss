@@ -15,7 +15,7 @@ name = "app"
 path = "src/main.rs"
 
 [dependencies]
-actix-rt = "=2.16.0"
+actix-rt = "=2.16.1"
 google-youtube3 = "=7.0.0"
 google-apis-common = "=8.0.0"
 hyper-util = { version = "=0.1.22", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
