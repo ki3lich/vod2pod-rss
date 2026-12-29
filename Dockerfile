@@ -9,7 +9,7 @@
 # `make test` runs the ffmpeg that ships. Renovate cannot propose this bump —
 # see the `debian` rule in `.renovaterc.json5`.
 ARG DEBIAN_CODENAME=trixie
-FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-1.100.1-${DEBIAN_CODENAME} AS chef
+FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-1.101.0-${DEBIAN_CODENAME} AS chef
 WORKDIR /app
 
 # ----------
