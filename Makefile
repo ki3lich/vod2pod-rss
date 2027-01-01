@@ -60,5 +60,12 @@ run:
 	redis-cli flushdb
 	cargo run
 
+run-debug:
+	redis-cli flushdb
+	cargo run --profile debugging
+
+check:
+	cargo check
+
 hot-reload:
 	cargo watch -s "redis-cli flushdb && cargo run"

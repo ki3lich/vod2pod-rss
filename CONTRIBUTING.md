@@ -95,6 +95,10 @@ you need to run at least once at the start of your development session (in codes
 
 run `make test`
 
+### check while editing
+
+run `make check`
+
 ### launch the server
 
 run `make run`

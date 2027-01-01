@@ -61,3 +61,18 @@ temp-env ={ version = "=0.3.6", features = ["async_closure"] }
 env_logger = "*"
 test-log = "0.2.11"
 ctor = "=1.0.15"
+
+# Dependencies' DWARF is most of target/; keep file:line backtraces for this
+# crate and opt into full debug info with `make run-debug`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true
